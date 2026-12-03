@@ -1,0 +1,6 @@
+{
+  "engine_sha256": "e135684fbc5128562d9bee9af07f0881289d441c721ba49417855ad332afcda5",
+  "adapter": "/code/engine_adapter.py",
+  "adapter_sha256": "37541cb4937798f9db357d9a92b208f390526290c6416d3ab37435f4aa6f04b4",
+  "model": "dd4bf88aa50bebb02e7a26fbebed14682befd037e3e89789ee22b9793f82d226"
+}
