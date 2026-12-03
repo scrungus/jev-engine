@@ -37,3 +37,15 @@ fn bounded_card_path_cites_and_reuses() -> Result<()> {
     assert!(execute(&mut db,&exact,|_|unreachable!()).is_err());
     Ok(())
 }
+#[test]
+fn deadline_does_not_start_verifier_after_slow_route() -> Result<()> {
+    let mut db=open(":memory:")?;
+    execute(&mut db,&json!({"op":"ingest","id":"1","scope":"s","text":"Inventory for the red box."}),|_|unreachable!())?;
+    let mut calls=0;
+    let r=execute(&mut db,&json!({"op":"search","scope":"s","query":"inventory","predicate":"supports","deadline_ms":10}),|_|{
+        calls+=1;std::thread::sleep(Duration::from_millis(25));
+        Ok(json!({"answer":{"type":"choice","choice":"yes","probabilities":{"yes":1.0,"no":0.0}}}))
+    })?;
+    assert_eq!(calls,1);assert_eq!(r["opened"],0);assert_eq!(r["partial"],true);
+    Ok(())
+}

@@ -64,6 +64,10 @@ fn decision(tx:&Transaction, row:i64, scope:&str, pair:Value, infer:&mut impl Fn
 }
 
 pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->Result<Value>)->Result<Value>{
+    let started=Instant::now();
+    let budget=req.get("deadline_ms").map(|_|bound(req,"deadline_ms",1000)).transpose()?;
+    let expired=||budget.is_some_and(|ms|started.elapsed()>=Duration::from_millis(ms as u64));
+    let mut interrupted=false;
     let scope=field(req,"scope")?;let query=field(req,"query")?;let predicate=field(req,"predicate")?;
     let routing=bound(req,"max_routes",8)?;let verification=bound(req,"max_passages",4)?;
     let shortlist=lookup(tx,req)?;
@@ -95,19 +99,22 @@ pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->R
     if lexical {pointers.sort_by(|a,b|b.0.total_cmp(&a.0).then(a.1.cmp(b.1)).then(a.5.cmp(&b.5)));}
     for (_,id,card,row,item,a,b) in pointers{
             if routes==routing || opened==verification {break;}
+            if expired(){interrupted=true;break;}
             let context=json!({"user":req["context"],"version":card["source_sha256"],"start":a,"end":b});
             let pair=|right:&str,rel:&str|json!({"left":query,"right":right,"predicate":rel,"context":context,"model":MODEL,"schema":"choice-v1"});
             routes+=1;
             if !lexical {let route=decision(tx,row,scope,pair(field(item,"label")?,"is relevant to the topic described by"),infer,&mut calls,&mut hits)?;
             if route["choice"]!="yes"{continue;}}
+            if expired(){interrupted=true;break;}
             let bytes:Vec<u8>=tx.query_row("SELECT substr(CAST(body AS BLOB),?,?) FROM docs WHERE row=?",params![a+1,b-a,row],|r|r.get(0))?;
             opened+=1;
             let ans=decision(tx,row,scope,pair(std::str::from_utf8(&bytes)?,predicate),infer,&mut calls,&mut hits)?;
+            if expired(){interrupted=true;break;}
             results.push(json!({"id":id,"answer":ans,"source_sha256":card["source_sha256"],"start":a,"end":b}));
     }
     results.sort_by(|a,b|b["answer"]["probabilities"]["yes"].as_f64().partial_cmp(&a["answer"]["probabilities"]["yes"].as_f64()).unwrap());
     results.truncate(bound(req,"top_k",verification)?);
-    Ok(json!({"mode":"card","rows":results,"calls":calls,"hits":hits,"shortlisted":shortlist["candidates"].as_array().unwrap().len(),"routes":routes,"opened":opened,"route_limit_reached":routes==routing,"passage_limit_reached":opened==verification}))
+    Ok(json!({"mode":"card","partial":interrupted,"deadline_elapsed":expired(),"rows":results,"calls":calls,"hits":hits,"shortlisted":shortlist["candidates"].as_array().unwrap().len(),"routes":routes,"opened":opened,"route_limit_reached":routes==routing,"passage_limit_reached":opened==verification}))
 }
 
 pub(super) fn derived(body:&str)->Value {
