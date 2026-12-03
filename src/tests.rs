@@ -18,3 +18,22 @@ fn retry_error_negative_and_reopen() -> Result<()> {
     assert_eq!(execute(&mut db,&q,|_|unreachable!())?["hits"],1);
     drop(db);std::fs::remove_file(path)?;Ok(())
 }
+#[test]
+fn bounded_card_path_cites_and_reuses() -> Result<()> {
+    let mut db=open(":memory:")?;
+    let body="Raven stores keys.";
+    let mut card=cards::derived(body);
+    card["topics"]=json!(["corvid"]);
+    let ingest=json!({"op":"ingest","scope":"a","id":"1","text":body,"card":card});
+    execute(&mut db,&ingest,|_|unreachable!())?;
+    let q=json!({"op":"search","scope":"a","query":"corvid","predicate":"is supported by","max_docs":1,"max_routes":1,"max_passages":1});
+    let cold=execute(&mut db,&q,|_|Ok(json!({"answer":{"type":"choice","choice":"yes","probabilities":{"yes":1.0,"no":0.0}}})))?;
+    assert_eq!(cold["calls"],2);assert_eq!(cold["opened"],1);assert_eq!(cold["rows"][0]["source_sha256"],card["source_sha256"]);
+    assert_eq!(execute(&mut db,&q,|_|unreachable!())?["hits"],2);
+    let mut bad=ingest.clone();bad["card"]["claims"][0]["end"]=json!(999);
+    assert!(execute(&mut db,&bad,|_|unreachable!()).is_err());
+    assert_eq!(execute(&mut db,&q,|_|unreachable!())?["hits"],2);
+    let mut exact=q.clone();exact["mode"]=json!("exhaustive");
+    assert!(execute(&mut db,&exact,|_|unreachable!()).is_err());
+    Ok(())
+}

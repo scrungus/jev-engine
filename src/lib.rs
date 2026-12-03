@@ -1,3 +1,4 @@
+mod cards;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,8 @@ pub fn open(path:&str)->Result<Connection>{
       CREATE TABLE IF NOT EXISTS docs(row INTEGER PRIMARY KEY,scope TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,tag TEXT NOT NULL,UNIQUE(scope,id));
       CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(body);
       CREATE TABLE IF NOT EXISTS relations(scope TEXT NOT NULL,k TEXT NOT NULL,doc INTEGER REFERENCES docs(row) ON DELETE CASCADE,answer TEXT NOT NULL,PRIMARY KEY(scope,k));
+      CREATE TABLE IF NOT EXISTS cards(doc INTEGER PRIMARY KEY REFERENCES docs(row) ON DELETE CASCADE,card TEXT NOT NULL);
+      CREATE VIRTUAL TABLE IF NOT EXISTS card_terms USING fts5(metadata);
       CREATE INDEX IF NOT EXISTS by_doc ON relations(doc);")?;
     Ok(db)
 }
@@ -26,21 +29,30 @@ pub fn execute(db:&mut Connection,req:&Value,mut infer:impl FnMut(&Value)->Resul
     let scope=field(req,"scope")?;let cmd=field(req,"op")?;let clock=Instant::now();
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result=match cmd {
-        "upsert"|"delete"=>{
+        "ingest"|"upsert"|"delete"=>{
             let id=field(req,"id")?;
             let old:Option<(i64,String)>=tx.query_row("SELECT row,body FROM docs WHERE scope=? AND id=?",params![scope,id],|r|Ok((r.get(0)?,r.get(1)?))).map(Some).or_else(|e|if e==rusqlite::Error::QueryReturnedNoRows{Ok(None)}else{Err(e)})?;
             if cmd=="delete"{
-                if let Some((row,_))=old {tx.execute("DELETE FROM terms WHERE rowid=?",[row])?;tx.execute("DELETE FROM docs WHERE row=?",[row])?;}
+                if let Some((row,_))=old {tx.execute("DELETE FROM card_terms WHERE rowid=?",[row])?;tx.execute("DELETE FROM terms WHERE rowid=?",[row])?;tx.execute("DELETE FROM docs WHERE row=?",[row])?;}
             }else{
                 let body=field(req,"text")?;let tag=req["tag"].as_str().unwrap_or("");
                 let row:i64=tx.query_row("INSERT INTO docs(scope,id,body,tag) VALUES(?,?,?,?) ON CONFLICT(scope,id) DO UPDATE SET body=excluded.body,tag=excluded.tag RETURNING row",params![scope,id,body,tag],|r|r.get(0))?;
                 if old.as_ref().map(|x|x.1.as_str())!=Some(body){
+                    tx.execute("DELETE FROM card_terms WHERE rowid=?",[row])?;
+                    tx.execute("DELETE FROM cards WHERE doc=?",[row])?;
                     tx.execute("DELETE FROM relations WHERE doc=?",[row])?;
                     tx.execute("DELETE FROM terms WHERE rowid=?",[row])?;
                     tx.execute("INSERT INTO terms(rowid,body) VALUES(?,?)",params![row,body])?;
                 }
+                if req.get("card").is_some(){cards::store(&tx,row,body,&req["card"])?;}
+                else if cmd=="ingest" || old.as_ref().map(|x|x.1.as_str())!=Some(body){cards::store(&tx,row,body,&cards::derived(body))?;}
             }json!({"ok":true})
         }
+        "backfill_card"=>{
+            let (row,body):(i64,String)=tx.query_row("SELECT row,body FROM docs WHERE scope=? AND id=?",params![scope,field(req,"id")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            cards::store(&tx,row,&body,&cards::derived(&body))?;json!({"ok":true})
+        }
+        "card_lookup"=>cards::lookup(&tx,req)?,
         "purge"=>json!({"purged":tx.execute("DELETE FROM relations WHERE scope=?",[scope])?}),
         "stats"=>json!({"relations":tx.query_row("SELECT count(*) FROM relations WHERE scope=?",[scope],|r|r.get::<_,i64>(0))?,
             "documents":tx.query_row("SELECT count(*) FROM docs WHERE scope=?",[scope],|r|r.get::<_,i64>(0))?}),
@@ -48,10 +60,17 @@ pub fn execute(db:&mut Connection,req:&Value,mut infer:impl FnMut(&Value)->Resul
             let mut stmt=tx.prepare("SELECT k,answer FROM relations WHERE scope=? ORDER BY k")?;
             let mut out=vec![];for x in stmt.query_map([scope],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{let(k,a)=x?;out.push(json!({"key":k,"answer":serde_json::from_str::<Value>(&a)?}));}json!({"scope":scope,"relations":out})
         }
+        "search"|"explain"|"warm" if req.get("mode").is_none() || req["mode"]=="card"=>cards::search(&tx,req,&mut infer)?,
         "search"|"decide"|"explain"=>{
             let query=field(req,"query")?;let predicate=field(req,"predicate")?;
             let tag=req["tag"].as_str();let mode=req["mode"].as_str().unwrap_or("exhaustive");
             let id=if cmd=="search"{None}else{Some(field(req,"id")?)};
+            if cmd=="search" && mode=="exhaustive" {
+                if req.get("max_exact_docs").is_none(){return Err("exact search requires max_exact_docs".into());}
+                let maximum=bound(req,"max_exact_docs",1)?;
+                let n:usize=tx.query_row("SELECT count(*) FROM docs WHERE scope=? AND (? IS NULL OR tag=?)",params![scope,tag,tag],|r|r.get(0))?;
+                if n>maximum{return Err("exact scope exceeds work ceiling".into());}
+            }
             let docs:Vec<(i64,String,String)>={
                 let read=|r:&rusqlite::Row|Ok((r.get(0)?,r.get(1)?,r.get(2)?));
                 if mode=="bm25" && id.is_none(){
