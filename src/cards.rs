@@ -63,7 +63,7 @@ fn decision(tx:&Transaction, row:i64, scope:&str, pair:Value, infer:&mut impl Fn
     *calls+=1;Ok(a.clone())
 }
 
-pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->Result<Value>)->Result<Value>{
+pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->Result<Value>,observe:&mut impl FnMut(Value))->Result<Value>{
     let started=Instant::now();
     let budget=req.get("deadline_ms").map(|_|bound(req,"deadline_ms",1000)).transpose()?;
     let expired=||budget.is_some_and(|ms|started.elapsed()>=Duration::from_millis(ms as u64));
@@ -73,7 +73,15 @@ pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->R
     let shortlist=lookup(tx,req)?;
     if req["op"]=="explain" {return Ok(json!({"mode":"card","plan":shortlist,"max_routes":routing,"max_passages":verification,"calls":0}));}
     let(mut routes,mut opened,mut calls,mut hits)=(0,0,0,0);
+    let report=|rows:&Vec<Value>,routes:usize,opened:usize| {
+        let mut ranked=rows.clone();
+        ranked.sort_by(|a,b|b["answer"]["probabilities"]["yes"].as_f64().partial_cmp(&a["answer"]["probabilities"]["yes"].as_f64()).unwrap());
+        ranked.truncate(req["top_k"].as_u64().unwrap_or(verification as u64) as usize);
+        json!({"mode":"card","partial":true,"rows":ranked,"routes":routes,"verified_passages":opened,"shortlisted":shortlist["candidates"].as_array().unwrap().len()})
+    };
+    bound(req,"top_k",verification)?;
     let mut results=Vec::new();
+    observe(report(&results,0,0));
     let lexical=match req.get("router").and_then(Value::as_str) {
         None|Some("winnow")=>false,Some("lexical")=>true,_=>return Err("unsupported router".into())
     };
@@ -111,6 +119,7 @@ pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->R
             let ans=decision(tx,row,scope,pair(std::str::from_utf8(&bytes)?,predicate),infer,&mut calls,&mut hits)?;
             if expired(){interrupted=true;break;}
             results.push(json!({"id":id,"answer":ans,"source_sha256":card["source_sha256"],"start":a,"end":b}));
+            observe(report(&results,routes,opened));
     }
     results.sort_by(|a,b|b["answer"]["probabilities"]["yes"].as_f64().partial_cmp(&a["answer"]["probabilities"]["yes"].as_f64()).unwrap());
     results.truncate(bound(req,"top_k",verification)?);
