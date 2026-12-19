@@ -37,3 +37,52 @@ fn bounded_card_path_cites_and_reuses() -> Result<()> {
     assert!(execute(&mut db,&exact,|_|unreachable!()).is_err());
     Ok(())
 }
+
+fn choice(yes: bool) -> Value {
+    let (name, p) = if yes { ("yes", 1.0) } else { ("no", 0.0) };
+    json!({"answer":{"type":"choice","choice":name,"probabilities":{"yes":p,"no":1.0-p}}})
+}
+
+#[test]
+fn card_bypass_skips_reads_and_writes() -> Result<()> {
+    let mut db = open(":memory:")?;
+    let doc = json!({"op":"ingest","scope":"a","id":"1","text":"Birds fly."});
+    execute(&mut db, &doc, |_| unreachable!())?;
+    let mut q = json!({"op":"search","scope":"a","query":"birds","predicate":"supports","bypass":true});
+    let stats = json!({"op":"stats","scope":"a"});
+    assert_eq!(execute(&mut db, &q, |_| Ok(choice(true)))?["calls"], 2);
+    assert_eq!(execute(&mut db, &stats, |_| unreachable!())?["relations"], 0);
+    q["bypass"] = json!(false);
+    execute(&mut db, &q, |_| Ok(choice(true)))?;
+    q["bypass"] = json!(true);
+    let fresh = execute(&mut db, &q, |_| Ok(choice(false)))?;
+    assert_eq!(fresh["hits"], 0);
+    assert_eq!(fresh["opened"], 0);
+    q["bypass"] = json!(false);
+    assert_eq!(execute(&mut db, &q, |_| unreachable!())?["hits"], 2);
+    Ok(())
+}
+
+#[test]
+fn distinct_labels_can_route_the_same_span_once() -> Result<()> {
+    let mut db = open(":memory:")?;
+    let body = "A corvid.";
+    let mut card = cards::derived(body);
+    let mut section = card["claims"][0].clone();
+    section["label"] = json!("Ravens");
+    card["sections"] = json!([card["claims"][0], section, section]);
+    let doc = json!({"op":"ingest","scope":"a","id":"1","text":body,"card":card});
+    execute(&mut db, &doc, |_| unreachable!())?;
+    let q = json!({"op":"search","scope":"a","query":"Ravens","predicate":"supports","max_routes":2});
+    let result = execute(&mut db, &q, |pair| Ok(choice(
+        pair["right"] == "Ravens" || pair["predicate"] == "supports"
+    )))?;
+    assert_eq!(result["routes"], 2);
+    assert_eq!(result["opened"], 1);
+    assert_eq!(result["calls"], 3);
+    assert_eq!(execute(&mut db, &q, |_| unreachable!())?["hits"], 3);
+    let mut other = q.clone();
+    other["query"] = json!("corvid");
+    assert_eq!(execute(&mut db, &other, |_| Ok(choice(true)))?["routes"], 1);
+    Ok(())
+}

@@ -47,11 +47,13 @@ pub(super) fn lookup(tx: &Transaction, req: &Value) -> Result<Value> {
     Ok(json!({"candidates":docs,"max_docs":limit,"calls":0}))
 }
 
-fn decision(tx:&Transaction, row:i64, scope:&str, pair:Value, infer:&mut impl FnMut(&Value)->Result<Value>, calls:&mut usize,hits:&mut usize)->Result<Value>{
+fn decision(tx:&Transaction, row:i64, scope:&str, pair:Value, bypass:bool, infer:&mut impl FnMut(&Value)->Result<Value>, calls:&mut usize,hits:&mut usize)->Result<Value>{
     let key=format!("{:x}",Sha256::digest(serde_json::to_vec(&json!([scope,row,pair]))?));
     use rusqlite::OptionalExtension;
-    if let Some(raw)=tx.query_row("SELECT answer FROM relations WHERE scope=? AND k=?",params![scope,key],|r|r.get::<_,String>(0)).optional()? {
-        *hits+=1;return Ok(serde_json::from_str(&raw)?);
+    if !bypass {
+        if let Some(raw)=tx.query_row("SELECT answer FROM relations WHERE scope=? AND k=?",params![scope,key],|r|r.get::<_,String>(0)).optional()? {
+            *hits+=1;return Ok(serde_json::from_str(&raw)?);
+        }
     }
     let output=infer(&pair)?;
     let a=&output["answer"];
@@ -59,13 +61,16 @@ fn decision(tx:&Transaction, row:i64, scope:&str, pair:Value, infer:&mut impl Fn
        !["yes","no"].iter().all(|k|a["probabilities"][k].as_f64().is_some_and(|x|(0.0..=1.0).contains(&x))){
         return Err("invalid scorer answer".into());
     }
-    tx.execute("INSERT INTO relations VALUES(?,?,?,?)",params![scope,key,row,a.to_string()])?;
+    if !bypass {
+        tx.execute("INSERT INTO relations VALUES(?,?,?,?)",params![scope,key,row,a.to_string()])?;
+    }
     *calls+=1;Ok(a.clone())
 }
 
 pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->Result<Value>)->Result<Value>{
     let scope=field(req,"scope")?;let query=field(req,"query")?;let predicate=field(req,"predicate")?;
     let routing=bound(req,"max_routes",8)?;let verification=bound(req,"max_passages",4)?;
+    let bypass=req["bypass"].as_bool().unwrap_or(false);
     let shortlist=lookup(tx,req)?;
     if req["op"]=="explain" {return Ok(json!({"mode":"card","plan":shortlist,"max_routes":routing,"max_passages":verification,"calls":0}));}
     let(mut routes,mut opened,mut calls,mut hits)=(0,0,0,0);
@@ -73,19 +78,24 @@ pub(super) fn search(tx:&Transaction,req:&Value,infer:&mut impl FnMut(&Value)->R
     'outer:for doc in shortlist["candidates"].as_array().ok_or("invalid shortlist")?{
         let id=field(doc,"id")?;let card=&doc["card"];
         let row:i64=tx.query_row("SELECT row FROM docs WHERE scope=? AND id=?",params![scope,id],|r|r.get(0))?;
-        let mut seen=std::collections::HashSet::new();
+        let mut routed=std::collections::HashSet::new();
+        let mut verified=std::collections::HashSet::new();
         for item in card["claims"].as_array().unwrap().iter().chain(card["sections"].as_array().unwrap()){
             if routes==routing || opened==verification {break 'outer;}
             let a=item["start"].as_u64().ok_or("invalid start")?;let b=item["end"].as_u64().ok_or("invalid end")?;
-            if !seen.insert((a,b)){continue;}
+            // A rejected claim cannot rule out a different section label.
+            // Once verified, the passage answer is independent of the label.
+            let label=field(item,"label")?;
+            if verified.contains(&(a,b)) || !routed.insert((a,b,label)){continue;}
             let context=json!({"user":req["context"],"version":card["source_sha256"],"start":a,"end":b});
             let pair=|right:&str,rel:&str|json!({"left":query,"right":right,"predicate":rel,"context":context,"model":MODEL,"schema":"choice-v1"});
             routes+=1;
-            let route=decision(tx,row,scope,pair(field(item,"label")?,"is relevant to the topic described by"),infer,&mut calls,&mut hits)?;
+            let route=decision(tx,row,scope,pair(label,"is relevant to the topic described by"),bypass,infer,&mut calls,&mut hits)?;
             if route["choice"]!="yes"{continue;}
             let bytes:Vec<u8>=tx.query_row("SELECT substr(CAST(body AS BLOB),?,?) FROM docs WHERE row=?",params![a+1,b-a,row],|r|r.get(0))?;
+            verified.insert((a,b));
             opened+=1;
-            let ans=decision(tx,row,scope,pair(std::str::from_utf8(&bytes)?,predicate),infer,&mut calls,&mut hits)?;
+            let ans=decision(tx,row,scope,pair(std::str::from_utf8(&bytes)?,predicate),bypass,infer,&mut calls,&mut hits)?;
             results.push(json!({"id":id,"answer":ans,"source_sha256":card["source_sha256"],"start":a,"end":b}));
         }
     }

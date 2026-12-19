@@ -9,3 +9,8 @@ echo '{"op":"search","scope":"notes","query":"inventory","predicate":"is support
 ```
 
 The shortlist uses SQLite FTS5 over card metadata. A routing decision opens at most one cited passage, and verification reads those source bytes. Results carry source hashes and byte offsets. Warm requests use the same limits and decision identities. Model calls occur only on misses. Supply scope, mode `exhaustive` and `max_exact_docs` for the explicit reference path. Older databases need `backfill_card` per scope and document ID; derived cards can be replaced with authored ones. Interactive serving, contention, and retrieval quality on real user cards still require validation.
+
+Set `"bypass":true` on a card search to score without reading or populating
+the decision cache. Each distinct label for a source range can use a route
+until one succeeds. Identical labels for that range are deduplicated, and the
+source passage is opened at most once per search.

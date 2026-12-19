@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert r.returncode;return
         r.check_returncode();return json.loads(r.stdout)
     call("upsert",id="x",text="right")
-    q=dict(id="x",query="left",predicate="supports")
+    q=dict(id="x",query="left",predicate="supports",mode="exhaustive")
     for context in ("fail","malformed"):
         call("decide",False,context=context,**q)
         assert call("explain",context=context,**q)["rows"][0]["cached"] is False
@@ -51,9 +51,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not call("explain",context="interrupt",**q)["rows"][0]["cached"]
     assert call("decide",context="interrupt",**q)["calls"]==1
     call("delete",id="reversed")
-    assert [r["id"] for r in call("search",query="left",predicate="supports")["rows"]]==["x"]
+    assert [r["id"] for r in call("search",mode="exhaustive",max_exact_docs=1,query="left",predicate="supports")["rows"]]==["x"]
+    card_query=dict(query="right",predicate="supports")
+    assert call("explain",**card_query)["plan"]["candidates"][0]["id"]=="x"
+    assert call("search",**card_query)["calls"]==1
+    assert call("search",**card_query)["hits"]==1
+    assert call("search",bypass=True,**card_query)["calls"]==1
+    assert not call("card_lookup",query="left")["candidates"]
     with sqlite3.connect(path) as db:assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
     print(json.dumps(dict(binary_sha256=hashlib.sha256(Path(cmd[0]).read_bytes()).hexdigest(),
         fixture="deterministic offline adapter",passed=["error unknown","malformed unknown","negative survives reopen",
         "old model fingerprint miss","old output schema miss","operand reversal miss","process group killed during write",
-        "post-crash miss and retry","deletion visibility","sqlite integrity"])))
+        "post-crash miss and retry","deletion visibility","card shortlist","card cache bypass","sqlite integrity"])))
