@@ -1,0 +1,256 @@
+diff --git a/arc_lab/codex_inference.py b/arc_lab/codex_inference.py
+index 4702fa1..dbd6bd6 100644
+--- a/arc_lab/codex_inference.py
++++ b/arc_lab/codex_inference.py
+@@ -100,6 +100,10 @@ class Codex:
+             value = json.loads(message)
+             if edits:
+                 value = source_edits.apply(context, value)
++        except source_edits.AnchorRejected as exc:
++            failure = Failure("invalid_output", observed, output_sha=digest(proc.stdout), subtype=str(exc))
++            failure.source_edit_rejection = dict(exc.diagnostic, section_envelope_sha256=digest(encode(context)))
++            raise failure from None
+         except source_edits.Rejected as exc:
+             raise Failure("invalid_output", observed, output_sha=digest(proc.stdout), subtype=str(exc)) from None
+         except json.JSONDecodeError:
+diff --git a/arc_lab/inference.py b/arc_lab/inference.py
+index 5a81f0f..29a87d1 100644
+--- a/arc_lab/inference.py
++++ b/arc_lab/inference.py
+@@ -44,6 +44,7 @@ class Result:
+ class Failure(RuntimeError):
+     def __init__(self, kind, usage=Usage(), *, output_sha=None, subtype=None):
+         super().__init__(kind)
++        self.source_edit_rejection = None
+         self.subtype = subtype
+         self.kind, self.usage, self.output_sha = kind, usage, output_sha
+ 
+diff --git a/arc_lab/source_edits.py b/arc_lab/source_edits.py
+index a1d4cf9..950f91f 100644
+--- a/arc_lab/source_edits.py
++++ b/arc_lab/source_edits.py
+@@ -11,6 +11,23 @@ class Rejected(ValueError):
+     pass
+ 
+ 
++class AnchorRejected(Rejected):
++    def __init__(self, subtype, index, source, edits):
++        super().__init__(subtype)
++        self.diagnostic = {"subtype": subtype, "edit_index": index,
++                           "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
++                           "edits": []}
++        # Only references into the pinned source can be reconstructed locally.
++        # Unmatched arbitrary worker text never enters the diagnostic archive.
++        for edit in edits:
++            entry = {}
++            for key in ("old", "new"):
++                text = edit[key]
++                offset = source.find(text)
++                entry[key] = {"chars": len(text), "source_char_offset": offset if offset >= 0 else None}
++            self.diagnostic["edits"].append(entry)
++
++
+ def enabled(context):
+     path = context.get("path")
+     return (isinstance(path, str) and isinstance(context.get("source"), str)
+@@ -44,12 +61,15 @@ def apply(context, answer):
+     for edit in edits:
+         if not isinstance(edit, dict) or set(edit) != {"old", "new"} or not all(isinstance(v,str) for v in edit.values()):
+             raise Rejected("wrong_fields")
++    for index, edit in enumerate(edits):
+         old,new = edit["old"],edit["new"]
+         if not old or old == new:
+             raise Rejected("unchanged")
+         offset = source.find(old)
+-        if offset < 0 or source.find(old,offset+1) >= 0:
+-            raise Rejected("nonunique_or_missing_anchor")
++        if offset < 0:
++            raise AnchorRejected("missing_anchor", index, source, edits)
++        if source.find(old, offset+1) >= 0:
++            raise AnchorRejected("duplicate_anchor", index, source, edits)
+         spans.append((offset,offset+len(old),new))
+     end = 0
+     chunks = []
+diff --git a/campaigns/jev/git_repair.py b/campaigns/jev/git_repair.py
+index 962c1b4..625ef7f 100644
+--- a/campaigns/jev/git_repair.py
++++ b/campaigns/jev/git_repair.py
+@@ -77,6 +77,36 @@ def terminal_context(source):
+                 "Preserve behavior and surrounding code. The controller restores the rest of the exact file.")
+ 
+ 
++def rejection_bytes(request, failure):
++    from arc_lab.bounded_loop import encode
++    record = failure.source_edit_rejection
++    source = request.context["source"]
++    if (set(record) != {"subtype", "edit_index", "source_sha256", "section_envelope_sha256", "edits"}
++            or failure.subtype not in ("missing_anchor", "duplicate_anchor")
++            or record["subtype"] != failure.subtype
++            or record["source_sha256"] != digest(source.encode())
++            or record["section_envelope_sha256"] != digest(encode(source_edits.packet(request.context)))):
++        raise ValueError("unbound anchor diagnostic")
++    edits = record["edits"]
++    if (not isinstance(edits, list) or not 1 <= len(edits) <= 8
++            or type(record["edit_index"]) is not int or not 0 <= record["edit_index"] < len(edits)):
++        raise ValueError("invalid diagnostic edit index")
++    for edit in edits:
++        if set(edit) != {"old", "new"}:
++            raise ValueError("invalid diagnostic edit")
++        for ref in edit.values():
++            if set(ref) != {"source_char_offset", "chars"}:
++                raise ValueError("invalid diagnostic reference")
++            offset, size = ref["source_char_offset"], ref["chars"]
++            if (type(size) is not int or not 0 <= size <= source_edits.MAX_ENVELOPE
++                    or offset is not None and (type(offset) is not int or not 0 <= offset <= len(source)-size)):
++                raise ValueError("invalid diagnostic span")
++    raw = encode(record)
++    if len(raw) > 2048:
++        raise ValueError("oversized anchor diagnostic")
++    return raw
++
++
+ def terminal_worker(db, cb, profile, request, adapter, decode=None):
+     from arc_lab import launcher
+     from arc_lab.inference import invoke, Failure
+@@ -86,6 +116,17 @@ def terminal_worker(db, cb, profile, request, adapter, decode=None):
+     try:
+         answer,receipt=invoke(adapter,request,account,profile)
+     except Failure as exc:
++        if exc.source_edit_rejection is not None:
++            # Only the source codec constructs this record. Publish it before the classification.
++            raw = rejection_bytes(request, exc)
++            dest = cb.folder / "source-edit-rejection.json"
++            tmp = cb.folder / "source-edit-rejection.tmp"
++            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as out:
++                out.write(raw)
++                out.flush()
++                os.fsync(out.fileno())
++            os.link(tmp, dest)
++            tmp.unlink()
+         (cb.folder/"classification").write_text(str(getattr(exc,"subtype",None) or "invalid-or-failed-response"))
+         raise
+     if not db.execute("SELECT 1 FROM codex_attempts WHERE operation=? AND thread=? AND input_total IS NOT NULL",
+diff --git a/tests/test_detached_anchor_archive.py b/tests/test_detached_anchor_archive.py
+new file mode 100644
+index 0000000..afc7fe3
+--- /dev/null
++++ b/tests/test_detached_anchor_archive.py
+@@ -0,0 +1,105 @@
++"""Exercise the detached commission CLI with synthetic pins and a stub process transport."""
++import json
++from pathlib import Path
++import sqlite3
++import subprocess
++import sys
++import tempfile
++import unittest
++from contextlib import ExitStack, redirect_stdout
++from io import StringIO
++from unittest.mock import patch
++from uuid import uuid4
++
++from arc_lab import limit_policy, source_edits, token_usage
++from arc_lab.bounded_loop import encode, digest
++from arc_lab.inference import Failure
++from campaigns.jev import commission
++
++
++class DetachedArchive(unittest.TestCase):
++    def exercise(self, anchor, subtype):
++        with tempfile.TemporaryDirectory() as temp, ExitStack() as st:
++            base = Path(temp)
++            folder = base / "fresh"
++            op = str(uuid4())
++            source = "π repeated repeated unique"
++            path = "src/main.rs"
++            marker = "novel-synthetic-replacement"
++            ctx = dict(path=path, source=source, base_sha256=digest(source.encode()),
++                       instructions=source_edits.PREFIX+path+"). Private fixture guidance.")
++            envelope = source_edits.packet(ctx)
++            dbpath = base / "codex-campaign.sqlite3"
++            db = sqlite3.connect(dbpath)
++            _, limit = token_usage.campaign_scope(db,100)
++            limit_policy.configure(db,"soft",limit)
++            profile = dict(role="worker",requested_model="gpt-6-luna",requested_effort="low")
++            parent=str(uuid4())
++            token_usage.reserve(db,parent,limit,profile=profile)
++            token_usage.observe(db,parent,"fixture-parent",dict(input_tokens=2,output_tokens=1))
++            db.close()
++            raw = source.encode()
++            packet=base/"packet.json"
++            packet.write_text(json.dumps(dict(path=path,source=source)))
++            (base/"task.json").write_text('{"repair":{}}')
++            events=[
++                dict(type="thread.started",thread_id=op),dict(type="turn.started"),
++                dict(type="item.completed",item=dict(type="agent_message",text=json.dumps(dict(
++                    path=path,edits=[dict(old="π",new="unique"),dict(old=anchor,new=marker)])))),
++                dict(type="turn.completed",usage=dict(input_tokens=5,output_tokens=2))]
++            stub=st.enter_context(patch("arc_lab.launcher.execute",return_value=subprocess.CompletedProcess(
++                [],0,b"\n".join(map(encode,events)),b"unrelated stderr sentinel")))
++            # No checkout, external process, provider profile or Kubernetes endpoint is used.
++            for name,value in [
++                ("subprocess.run",lambda *a,**kw:None),
++                ("arc_lab.launcher.preflight",lambda *a:None),
++                ("campaigns.jev.scorer_broker.bind",lambda db:None),
++                ("campaigns.jev.scorer_v2_pins.pinned",lambda p,*a:p.read_bytes()),
++                ("campaigns.jev.scorer_v2_pins.SEED",digest(raw)),
++                ("campaigns.jev.scorer_v2_pins.verify",lambda *a:{}),
++                ("campaigns.jev.scorer_v2_pins.verify_checkpoint",lambda *a:None),
++                ("campaigns.jev.git_repair.Controller",lambda *a:type("Idle",(),{"ready":lambda self:None})()),
++                ("campaigns.jev.deadline.terminal.assignment.PARENT",parent),
++                ("campaigns.jev.deadline.terminal.context",lambda tree:(raw,ctx)),
++                ("campaigns.jev.deadline.terminal.reserve",lambda db,op,limit,profile:token_usage.reserve(
++                    db,op,limit,profile=profile,repair=(parent,"fixture"))),
++                ("campaigns.jev.deadline.terminal.apply",lambda _,answer:answer["source"].encode()),
++                ("campaigns.jev.git_repair.Callbacks.check",lambda cb,sha:setattr(cb,"checked",sha)),
++                ("campaigns.jev.git_repair.Callbacks.grade",lambda cb:dict(result=dict(candidate=cb.checked,deadline_v1={}))),
++            ]: st.enter_context(patch(name,value))
++            st.enter_context(patch.object(sys,"path",[str(Path(commission.__file__).resolve().parents[2]/"runner/scorer-projection")]+sys.path))
++            st.enter_context(patch("git_grade.render",return_value={}))
++            argv=["arc",str(base),str(folder),"--worker-backend","k3s-repair","--continuation",str(packet),
++                  "--scorer-v2-stage",str(base),"--git-repair-packet",str(packet),"--terminal-git-edit",
++                  "--host-provider","arc-scorer-stdio","--terminal-assignment","deadline-assignment-v1",
++                  "--terminal-grant-operation",op,"--terminal-successor-archive",str(packet)]
++            with patch.object(sys,"argv",argv), redirect_stdout(StringIO()):
++                if subtype:
++                    with self.assertRaises(Failure) as failed: commission.main()
++                    self.assertEqual(failed.exception.subtype,subtype)
++                else: commission.main()
++            self.assertEqual(stub.call_count,1)
++            self.assertEqual((folder/"operation").read_text(),op)
++            file=folder/"source-edit-rejection.json"
++            if subtype:
++                self.assertEqual((folder/"classification").read_text(),subtype)
++                self.assertFalse((folder/"candidate.patch").exists())
++                raw_archive=file.read_bytes()
++                self.assertLessEqual(len(raw_archive),2048)
++                self.assertEqual(file.stat().st_mode & 0o777,0o600)
++                self.assertEqual(json.loads(raw_archive),dict(subtype=subtype,edit_index=1,
++                    source_sha256=ctx["base_sha256"],section_envelope_sha256=digest(encode(envelope)),
++                    edits=[dict(old=dict(chars=1,source_char_offset=0),new=dict(chars=6,source_char_offset=20)),
++                           dict(old=dict(chars=len(anchor),source_char_offset=source.find(anchor) if anchor in source else None),
++                                new=dict(chars=len(marker),source_char_offset=None))]))
++                self.assertEqual(file.read_bytes(),raw_archive)
++            else:
++                self.assertFalse(file.exists())
++                self.assertIn(marker,(folder/"candidate.patch").read_text())
++            with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True) as reopened:
++                self.assertEqual(reopened.execute("SELECT input_total,output_total FROM codex_attempts WHERE operation=?",(op,)).fetchall(),[(5,2)])
++                self.assertEqual(token_usage.summary(reopened)["known_tokens"],10)
++
++    def test_missing(self): self.exercise("missing-synthetic-anchor","missing_anchor")
++    def test_duplicate(self): self.exercise("repeated","duplicate_anchor")
++    def test_unique(self): self.exercise("unique",None)
+diff --git a/tests/test_source_edits.py b/tests/test_source_edits.py
+index 8d73678..8a21e95 100644
+--- a/tests/test_source_edits.py
++++ b/tests/test_source_edits.py
+@@ -30,7 +30,7 @@ class SourceEdits(unittest.TestCase):
+         def apply(edits): return source_edits.apply(self.context,dict(path=self.path,edits=edits))
+         with self.assertRaisesRegex(ValueError,"overlapping"):
+             apply([dict(old="main",new="main2"),dict(old="main()",new="other()")])
+-        with self.assertRaisesRegex(ValueError,"missing_anchor"):
++        with self.assertRaisesRegex(ValueError,"duplicate_anchor"):
+             apply([dict(old="n",new="N")])
+         with self.assertRaisesRegex(ValueError,"source_size"):
+             apply([dict(old="start",new="x"*32768)])

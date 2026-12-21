@@ -1,0 +1,261 @@
+diff --git a/arc_lab/token_usage.py b/arc_lab/token_usage.py
+index 7639f0b..e91fcd1 100644
+--- a/arc_lab/token_usage.py
++++ b/arc_lab/token_usage.py
+@@ -38,6 +38,11 @@ def reserve(db, operation, limit=None, *, resume_thread=None, profile=None, task
+         if receipt_waiver.blocks(state):
+             raise RuntimeError("pending or unknown Codex usage; reconcile before retry")
+         ceiling = state.get("measured_admission_ceiling")
++        if repair and waiver_amendment.exists(db,"jev_detached_deadline_v1"):
++            from campaigns.jev.deadline import registration
++            if repair[0]==registration.assignment.PARENT:
++                registration.validate(db,registration.CAMPAIGN,*repair,operation)
++                require_grant=True
+         grant = waiver_amendment.grant(db, repair)
+         if require_grant and not grant:
+             raise ValueError("missing operation-specific detached grant")
+diff --git a/arc_lab/waiver_amendment.py b/arc_lab/waiver_amendment.py
+index 40bac42..25a1e34 100644
+--- a/arc_lab/waiver_amendment.py
++++ b/arc_lab/waiver_amendment.py
+@@ -26,8 +26,13 @@ def ceiling(db, spec, ordinary):
+     return row[1] if row else ordinary
+ 
+ 
+-def registered(db, campaign, pair):
++def registered(db, campaign, pair, operation=None):
+     """Accept only a queued spec from a hash-verified, committed ARC campaign report."""
++    if exists(db,"jev_detached_deadline_v1"):
++        from campaigns.jev.deadline import registration
++        if pair[0]==registration.assignment.PARENT:
++            registration.validate(db,campaign,*pair,operation)
++            return
+     if exists(db,"catalog_handoffs"):
+         for task, sha, raw in db.execute("""SELECT task,origin_sha,origin FROM catalog_handoffs
+                 JOIN campaign_reports ON sha=origin_sha WHERE phase='queued'"""):
+@@ -74,7 +79,11 @@ def prepare(db, campaign, waived, approval, operation, parent, pin, amount, reas
+         known=state["known_tokens"]
+         if known < previous and (reference is None or previous-known >= reference or limit-known != reference):
+             raise ValueError("reference must exceed residual and delta must equal its shortfall")
+-        registered(db,campaign,(parent,pin))
++        if exists(db,"jev_detached_deadline_v1"):
++            from campaigns.jev.deadline import registration
++            if parent==registration.assignment.PARENT and (reference!=11052 or amount!=6752 or known!=8652660 or previous!=8656960):
++                raise ValueError("detached allowance differs from reviewed residual")
++        registered(db,campaign,(parent,pin),operation)
+         if blocks(state) or known >= limit or limit>int(scope[1]):
+             raise ValueError("unresolved, exhausted or over-cap amendment")
+         if (not exists(db,"codex_roles") or not db.execute("""SELECT 1 FROM codex_attempts JOIN codex_roles USING(operation)
+diff --git a/campaigns/jev/commission.py b/campaigns/jev/commission.py
+index c64861f..e05d4bd 100644
+--- a/campaigns/jev/commission.py
++++ b/campaigns/jev/commission.py
+@@ -343,7 +343,10 @@ def main(*, scorer_clients=None, projection_runtime=None, native_git_host=None):
+     parser.add_argument("--terminal-assignment",choices=["deadline-assignment-v1"])
+     parser.add_argument("--terminal-grant-operation")
+     parser.add_argument("--terminal-successor-archive",type=Path)
++    parser.add_argument("--deadline-registration",choices=("register","read"))
+     args = parser.parse_args()
++    if args.deadline_registration and (args.terminal_assignment!="deadline-assignment-v1" or args.verify_git_repair):
++        parser.error("explicit deadline terminal assignment required")
+     if any((args.terminal_assignment,args.terminal_grant_operation,args.terminal_successor_archive)):
+         if not all((args.terminal_assignment,args.terminal_grant_operation,args.terminal_successor_archive,args.terminal_git_edit)):
+             parser.error("deadline assignment requires explicit terminal operation and successor archive")
+@@ -365,6 +368,11 @@ def main(*, scorer_clients=None, projection_runtime=None, native_git_host=None):
+         if (packet["path"] != "src/main.rs" or
+                 hashlib.sha256(packet["source"].encode()).hexdigest() != pins.SEED):
+             parser.error("Git repair packet does not identify retained source")
++        if args.deadline_registration:
++            from .deadline import registration
++            print(json.dumps(registration.run(args.base,args.terminal_successor_archive,args.terminal_grant_operation,
++                                              args.deadline_registration=="read"),sort_keys=True))
++            return
+         if args.host_provider:
+             from . import scorer_broker
+             native_git_host = scorer_broker.bind
+diff --git a/campaigns/jev/deadline/registration.py b/campaigns/jev/deadline/registration.py
+new file mode 100644
+index 0000000..3f6e324
+--- /dev/null
++++ b/campaigns/jev/deadline/registration.py
+@@ -0,0 +1,75 @@
++"""Operator registration of the single detached Jev deadline assignment."""
++import fcntl
++import hashlib
++import json
++import os
++import sqlite3
++from pathlib import Path
++from contextlib import closing
++from uuid import UUID
++from . import terminal
++from . import deadline_assignment_v1 as assignment
++from ..scorer_v2_pins import pinned
++
++CAMPAIGN = "01432eb3-b011-419e-8869-cb77623493aa"
++RECEIPT = "cbbfa4f99135bf5c99ddf65888711a11e1dd0690e1a4298e3a571a3e5b50ed82"
++TABLE = "jev_detached_deadline_v1"
++
++def contract():
++    here=terminal.ROOT.parent
++    from arc_lab import token_usage,waiver_amendment
++    paths=[here/'commission.py',here/'git_repair.py',here/'git_dispatch.py',here/'git_controller.py',
++           terminal.ROOT/'terminal.py',terminal.ROOT/'deadline_assignment_v1.py',
++           here.parents[1]/'runner/scorer-projection/git_grade.py',
++           Path(token_usage.__file__),Path(waiver_amendment.__file__)]
++    versions={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
++    return dict(versions=versions,campaign=CAMPAIGN, receipt_sha256=RECEIPT, assignment=terminal.SPEC,
++                launch="terminal-git-edit-v1", backend="k3s-repair", provider="arc-scorer-stdio",
++                detached=True, promotion=False)
++
++def encoded():
++    return json.dumps(contract(), sort_keys=True, separators=(",",":")).encode()
++
++def binding():
++    return hashlib.sha256(encoded()).hexdigest()
++
++def validate(db, campaign, parent, pin, operation):
++    if (campaign,parent,pin)!=(CAMPAIGN,assignment.PARENT,binding()) or str(UUID(operation))!=operation:
++        raise ValueError("detached grant scope mismatch")
++    if db.execute("SELECT campaign_id FROM campaign_scope WHERE singleton=1").fetchone()!=(CAMPAIGN,):
++        raise ValueError("wrong campaign")
++    stored=db.execute("SELECT operation,contract FROM "+TABLE+" WHERE singleton=1").fetchone()
++    if stored!=(operation,encoded()):
++        raise ValueError("detached registration mismatch")
++    row=db.execute("""SELECT role,requested_model,requested_effort,input_total-baseline_input,
++                       output_total-baseline_output FROM codex_attempts JOIN codex_roles USING(operation)
++                       WHERE operation=?""",(parent,)).fetchone()
++    if row!=("worker","gpt-6-luna","low",10910,142):
++        raise ValueError("parent receipt mismatch")
++
++def run(base, archive_path, operation, readback=False):
++    base=base.resolve(strict=True)
++    terminal.context(pinned(archive_path,assignment.ARCHIVE))
++    prior=base/"detached-scorer-terminal-51"
++    pinned(prior/"operation",hashlib.sha256(assignment.PARENT.encode()).hexdigest())
++    receipt=json.loads(pinned(prior/"terminal-receipt.json",RECEIPT))
++    fd=os.open(base,os.O_DIRECTORY)
++    try:
++        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
++        mode="ro" if readback else "rw"
++        with closing(sqlite3.connect((base/"codex-campaign.sqlite3").as_uri()+"?mode="+mode,uri=True)) as db, db:
++            db.execute("BEGIN" if readback else "BEGIN IMMEDIATE")
++            parent=assignment.PARENT
++            if db.execute("SELECT thread,input_total,output_total FROM codex_attempts WHERE operation=?",(parent,)).fetchone()!=(
++                    receipt["thread"],receipt["usage"]["input_tokens"],receipt["usage"]["output_tokens"]):
++                raise ValueError("receipt differs from ledger")
++            if not readback:
++                db.execute("CREATE TABLE IF NOT EXISTS "+TABLE+" (singleton INTEGER PRIMARY KEY CHECK(singleton=1),operation TEXT UNIQUE NOT NULL,contract BLOB NOT NULL)")
++                if not db.execute("SELECT 1 FROM "+TABLE).fetchone():
++                    if db.execute("SELECT 1 FROM codex_attempts WHERE operation=?",(operation,)).fetchone() or db.execute(
++                            "SELECT 1 FROM repair_admissions WHERE parent=?",(parent,)).fetchone():
++                        raise ValueError("registration needs fresh succession")
++                    db.execute("INSERT INTO "+TABLE+" VALUES(1,?,?)",(operation,encoded()))
++            validate(db,CAMPAIGN,parent,binding(),operation)
++            return dict(binding=binding(), operation=operation, campaign=CAMPAIGN, parent=parent)
++    finally: os.close(fd)
+diff --git a/campaigns/jev/deadline/terminal.py b/campaigns/jev/deadline/terminal.py
+index 684d5a9..60bd81f 100644
+--- a/campaigns/jev/deadline/terminal.py
++++ b/campaigns/jev/deadline/terminal.py
+@@ -32,7 +32,9 @@ def apply(source,result):
+     return assignment.apply(source,dict(result,base_sha256=assignment.SOURCE))
+ 
+ def reserve(db,operation,limit,profile):
+-    pair=waiver_amendment.binding(SPEC)
++    from . import registration
++    pair=(assignment.PARENT,registration.binding())
++    registration.validate(db,registration.CAMPAIGN,*pair,operation)
+     if str(UUID(operation))!=operation: raise ValueError('noncanonical operation')
+     parent=db.execute('SELECT role, requested_model, requested_effort,input_total-baseline_input,output_total-baseline_output FROM codex_roles JOIN codex_attempts USING(operation) WHERE operation=?',(pair[0],)).fetchone()
+     if parent!=('worker','gpt-6-luna','low',10910,142) or profile!=dict(role=parent[0],requested_model=parent[1],requested_effort=parent[2]):
+diff --git a/tests/deadline_lab_contract.py b/tests/deadline_lab_contract.py
+index 6d2937f..8acffb8 100644
+--- a/tests/deadline_lab_contract.py
++++ b/tests/deadline_lab_contract.py
+@@ -8,7 +8,7 @@ sys.path.insert(0,str(Path.cwd()))
+ from arc_lab import token_usage as m,receipt_waiver,waiver_amendment as wa,limit_policy,source_edits,pending_worker,bounded_loop
+ from arc_lab.inference import Result,Usage
+ from campaigns.jev import commission
+-from campaigns.jev.deadline import terminal as target
++from campaigns.jev.deadline import terminal as target,registration
+ from campaigns.jev.git_repair import Controller
+ s=Path.home()/'arc-jev-pilot.DNld2S/detached-scorer-terminal-51'
+ stage=Path.home()/'arc-mixed-stage.2wsIqbz8'
+@@ -34,38 +34,56 @@ def submit(self,folder,raw,binding):
+     return dict(operation=op,role=role,source=source,tree=tree,manifest=hashlib.sha256(raw).hexdigest(),job=str(uuid4()),pod=str(uuid4()),result=result)
+ with tempfile.TemporaryDirectory() as td,ExitStack() as st:
+     base=Path(td); archive=base/'seed.tar'; archive.write_bytes(tree)
+-    db=sqlite3.connect(base/'codex-campaign.sqlite3');camp,limit=m.campaign_scope(db,9000000)
+-    limit_policy.configure(db,'soft',limit)
+-    prof=dict(role='worker',requested_model='gpt-6-luna',requested_effort='low')
++    import shutil
+     parent=target.assignment.PARENT
+-    assert m.reserve(db,parent,limit,profile=prof)
+-    assert m.observe(db,parent,'parent-fixture',dict(input_tokens=10910,output_tokens=142))
+-    waived,approval,op=map(str,[uuid4(),uuid4(),uuid4()])
+-    assert m.reserve(db,waived,limit)
+-    receipt_waiver.record(db,camp,waived,'fixture',4300,'test','test')
+-    pair=wa.binding(target.SPEC);reason='disposable approval only'
+-    terms=(db,camp,waived,approval,op,*pair,6752,reason)
+-    try:wa.prepare(*terms,reference=11052)
+-    except ValueError as err: assert str(err)=='no verified queued repair binding'
+-    else:raise AssertionError('unregistered accepted')
+-    # A synthetic registered report exists only in this disposable campaign.
+-    report=dict(campaign_id=camp,pending_worker=dict(task=str(uuid4()),choice='worker:deadline-assignment-v1',spec=target.SPEC))
+-    pending_worker.save(db,report);db.execute('INSERT INTO campaign_reports VALUES(?)',(bounded_loop.digest(bounded_loop.encode(report)),));db.commit()
++    op,approval=map(str,[uuid4(),uuid4()])
++    prior=base/s.name;prior.mkdir()
++    for name in ('terminal-receipt.json','operation'):
++        shutil.copyfile(s/name,prior/name)
++    def backup(src,dst):
++        with sqlite3.connect(src.as_uri()+'?mode=ro',uri=True) as original, sqlite3.connect(dst) as copied:
++            original.backup(copied)
++    backup(s.parent/'codex-campaign.sqlite3',base/'codex-campaign.sqlite3')
++    (base/'metered-51').mkdir()
++    backup(s.parent/'metered-51/loop.db',base/'metered-51/loop.db')
++    db=sqlite3.connect(base/'codex-campaign.sqlite3')
++    assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='catalog_handoffs'").fetchone()
++    camp,limit=m.campaign_scope(db,None)
++    prof=dict(role='worker',requested_model='gpt-6-luna',requested_effort='low')
++    waived,=db.execute("SELECT operation FROM receipt_waivers").fetchone()
++    pair=(parent,registration.binding())
++    terms=(db,camp,waived,approval,op,*pair,6752,'disposable approval only')
++    assert m.summary(db)['known_tokens']==8652660
++    argv=['commission',str(base),str(base/'work'),'--continuation',str(base/'metered-51/loop.db'),'--worker-backend','k3s-repair','--host-provider','arc-scorer-stdio','--scorer-v2-stage',str(stage),'--git-repair-packet',str(stage/'git-repair-task.mr4pgfct/packet.json'),'--terminal-git-edit','--terminal-assignment','deadline-assignment-v1','--terminal-grant-operation',op,'--terminal-successor-archive',str(archive)]
++    for action in ('register','register','read'):
++        with patch.object(sys,'argv',argv+['--deadline-registration',action]):commission.main()
++    try:
++        with patch.object(sys,'argv',[str(uuid4()) if x==op else x for x in argv]+['--deadline-registration','register']):commission.main()
++    except ValueError:pass
++    else:raise AssertionError('changed registration accepted')
++    try:wa.prepare(db,camp,waived,approval,op,parent,'a'*64,6752,'changed scope',reference=11052)
++    except ValueError:pass
++    else:raise AssertionError('altered scope accepted')
+     with ExitStack() as locks:
+         fd=os.open(base,os.O_DIRECTORY);locks.callback(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+         before=list(db.iterdump());p=wa.prepare(*terms,reference=11052);assert before==list(db.iterdump())
++        assert p['ceiling']==8663712
++        try:wa.prepare(*terms,expect='0'*64,reference=11052)
++        except ValueError:pass
++        else:raise AssertionError('stale preview accepted')
+         wa.prepare(*terms,expect=p['preview'],reference=11052)
+-    assert not target.reserve(db,str(uuid4()),limit,prof)
++    try:target.reserve(db,str(uuid4()),limit,prof)
++    except ValueError:pass
++    else:raise AssertionError('another operation admitted')
+     try:m.reserve(db,op,limit,profile=prof,repair=(parent,'0'*64),require_grant=True)
+-    except ValueError as err:assert str(err)=='missing operation-specific detached grant'
++    except ValueError as err:assert str(err)=='detached grant scope mismatch'
+     else:raise AssertionError('forged binding accepted')
+-    for name,value in [('campaigns.jev.scorer_v2_pins.verify_checkpoint',lambda *a:None),('campaigns.jev.scorer_broker.bind',lambda db:None),('arc_lab.launcher.preflight',lambda *a:None),('arc_lab.codex_inference.Codex.infer',infer)]:
++    for name,value in [('campaigns.jev.scorer_broker.bind',lambda db:None),('arc_lab.launcher.preflight',lambda *a:None),('arc_lab.codex_inference.Codex.infer',infer)]:
+         st.enter_context(patch(name,value))
+     st.enter_context(patch.object(Controller,'ready',lambda self:None))
+     st.enter_context(patch.object(Controller,'submit',submit))
+     st.enter_context(patch.object(git_grade,'REMOTE',str(s/'checkout')))
+     st.enter_context(patch.object(git_grade,'REF',git_grade.TIP))
+-    argv=['commission',str(base),str(base/'work'),'--continuation',str(base/'metered-51/loop.db'),'--worker-backend','k3s-repair','--host-provider','arc-scorer-stdio','--scorer-v2-stage',str(stage),'--git-repair-packet',str(stage/'git-repair-task.mr4pgfct/packet.json'),'--terminal-git-edit','--terminal-assignment','deadline-assignment-v1','--terminal-grant-operation',op,'--terminal-successor-archive',str(archive)]
+     with patch.object(sys,'argv',argv):commission.main()
+     assert calls==[op] and len(jobs)==2 and jobs[0][0]==jobs[1][0] and not target.reserve(db,op,limit,prof)
+     assert db.execute('SELECT input_total,output_total FROM codex_attempts WHERE operation=?',(op,)).fetchone()==(19,4)

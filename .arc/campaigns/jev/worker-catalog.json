@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "job-field-scope",
+      "field": "scope",
+      "objective": "Reject whitespace-only scope values on upsert while preserving nonblank inputs.",
+      "repository": "scrungus/jev-engine",
+      "revision": "faa063d16e808bcf55bc935fab7488041bb3f2e3",
+      "allowed_paths": [
+        "src/lib.rs"
+      ],
+      "evaluator": "jev-nonblank-field@1",
+      "evaluator_sha256": "0532f7dda65bb8e03fd8cb1998c1b996236ba18ff5eafe3fe3303e805f215482"
+    },
+    {
+      "id": "job-field-id",
+      "field": "id",
+      "objective": "Reject whitespace-only id values on upsert while preserving nonblank inputs.",
+      "repository": "scrungus/jev-engine",
+      "revision": "faa063d16e808bcf55bc935fab7488041bb3f2e3",
+      "allowed_paths": [
+        "src/lib.rs"
+      ],
+      "evaluator": "jev-nonblank-field@1",
+      "evaluator_sha256": "0532f7dda65bb8e03fd8cb1998c1b996236ba18ff5eafe3fe3303e805f215482"
+    }
+  ]
+}
