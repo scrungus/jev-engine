@@ -4,7 +4,7 @@ COPY arc_lab /opt/arc_lab
 COPY jev /opt/jev
 COPY baseline /opt/baseline
 COPY package grade.py /opt/
-COPY vendor /opt/vendor
+COPY --chown=65532:65532 vendor /opt/vendor
 ENV RUSTUP_TOOLCHAIN=1.91.1-x86_64-unknown-linux-musl
 USER 65532:65532
 ENTRYPOINT ["python3","-I","-B","/opt/grade.py"]
