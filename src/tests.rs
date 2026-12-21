@@ -86,3 +86,42 @@ fn distinct_labels_can_route_the_same_span_once() -> Result<()> {
     assert_eq!(execute(&mut db, &other, |_| Ok(choice(true)))?["routes"], 1);
     Ok(())
 }
+
+#[test]
+fn deadline_does_not_start_verifier_after_slow_route() -> Result<()> {
+    let mut db=open(":memory:")?;
+    execute(&mut db,&json!({"op":"ingest","id":"1","scope":"s","text":"Inventory for the red box."}),|_|unreachable!())?;
+    let mut calls=0;
+    let r=execute(&mut db,&json!({"op":"search","scope":"s","query":"inventory","predicate":"supports","deadline_ms":10}),|_|{
+        calls+=1;std::thread::sleep(Duration::from_millis(25));
+        Ok(json!({"answer":{"type":"choice","choice":"yes","probabilities":{"yes":1.0,"no":0.0}}}))
+    })?;
+    assert_eq!(calls,1);assert_eq!(r["opened"],0);assert_eq!(r["partial"],true);
+    Ok(())
+}
+
+#[test]
+fn lexical_router_deduplicates_spans_per_document_and_honors_bypass() -> Result<()> {
+    let mut db = open(":memory:")?;
+    let text = "Raven nest";
+    let mut card = cards::derived(text);
+    let mut label = card["claims"][0].clone();
+    label["label"] = json!("Raven");
+    card["sections"] = json!([label]);
+    for id in ["a", "b"] {
+        let req = json!({"op":"ingest", "scope":"s", "id":id, "text":text, "card":card});
+        execute(&mut db, &req, |_| unreachable!())?;
+    }
+    let query = json!({"op":"search", "scope":"s", "router":"lexical", "query":"Raven",
+                       "predicate":"supports", "bypass":true, "max_routes":4, "max_passages":4});
+    let result = execute(&mut db, &query, |pair| {
+        assert_eq!(pair["predicate"], "supports");
+        Ok(choice(true))
+    })?;
+    assert_eq!(result["routes"], 2);
+    assert_eq!(result["opened"], 2);
+    assert_eq!(result["calls"], 2);
+    assert_ne!(result["rows"][0]["id"], result["rows"][1]["id"]);
+    assert_eq!(execute(&mut db, &json!({"op":"stats","scope":"s"}), |_| unreachable!())?["relations"], 0);
+    Ok(())
+}

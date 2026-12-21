@@ -14,3 +14,4 @@ Set `"bypass":true` on a card search to score without reading or populating
 the decision cache. Each distinct label for a source range can use a route
 until one succeeds. Identical labels for that range are deduplicated, and the
 source passage is opened at most once per search.
+For a bounded card search, set `reply_deadline_ms` and `validation_reserve_ms` in the JSON request. The CLI writes and flushes one JSON line; read that line to receive the response, then reap the process separately. Waiting for EOF includes drain time. The reserve covers client-side validation and launch/scheduling overhead and should be tested on the deployment host. The engine clock starts at CLI entry. A partial response contains only verified passages observed before the cutoff, with coverage and outstanding-scorer status. An already admitted call can continue after the line is delivered. Partial result sets are never cached as complete.

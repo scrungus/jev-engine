@@ -25,7 +25,10 @@ pub fn open(path:&str)->Result<Connection>{
       CREATE INDEX IF NOT EXISTS by_doc ON relations(doc);")?;
     Ok(db)
 }
-pub fn execute(db:&mut Connection,req:&Value,mut infer:impl FnMut(&Value)->Result<Value>)->Result<Value>{
+pub fn execute(db:&mut Connection,req:&Value,infer:impl FnMut(&Value)->Result<Value>)->Result<Value>{
+    execute_observed(db,req,infer,|_|{})
+}
+pub fn execute_observed(db:&mut Connection,req:&Value,mut infer:impl FnMut(&Value)->Result<Value>,mut observe:impl FnMut(Value))->Result<Value>{
     let scope=field(req,"scope")?;let cmd=field(req,"op")?;let clock=Instant::now();
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result=match cmd {
@@ -60,7 +63,7 @@ pub fn execute(db:&mut Connection,req:&Value,mut infer:impl FnMut(&Value)->Resul
             let mut stmt=tx.prepare("SELECT k,answer FROM relations WHERE scope=? ORDER BY k")?;
             let mut out=vec![];for x in stmt.query_map([scope],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{let(k,a)=x?;out.push(json!({"key":k,"answer":serde_json::from_str::<Value>(&a)?}));}json!({"scope":scope,"relations":out})
         }
-        "search"|"explain"|"warm" if req.get("mode").is_none() || req["mode"]=="card"=>cards::search(&tx,req,&mut infer)?,
+        "search"|"explain"|"warm" if req.get("mode").is_none() || req["mode"]=="card"=>cards::search(&tx,req,&mut infer,&mut observe)?,
         "search"|"decide"|"explain"=>{
             let query=field(req,"query")?;let predicate=field(req,"predicate")?;
             let tag=req["tag"].as_str();let mode=req["mode"].as_str().unwrap_or("exhaustive");
