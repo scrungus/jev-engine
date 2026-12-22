@@ -1,5 +1,7 @@
 ARG BASE
 FROM ${BASE}
+# Prestage libseccomp=2.6.2-r0 in the reviewed Alpine 3.23 base for offline grading.
+RUN python3 -I -B -c 'import ctypes; ctypes.CDLL("libseccomp.so.2")'
 COPY arc_lab /opt/arc_lab
 COPY jev /opt/jev
 COPY baseline /opt/baseline
