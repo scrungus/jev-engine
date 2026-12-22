@@ -61,6 +61,15 @@ def grade(req):
         return "failed",dict(reason="build or test failure")
     ok=all(f+"-normal-accepted" in after["checks"] and f+"-blank-rejected" in after["checks"]
            for f in ("scope","id"))
+    if "promotion" in req:
+        # A promotion has its own reviewed lookup regression limit.
+        limit=req["criteria"].get("max_lookup_regression_pct")
+        if type(limit) is not int or not 0 <= limit <= 100:
+            return "failed",dict(reason="missing reviewed lookup limit")
+        ok=ok and after["ns"]*100<=before["ns"]*(100+limit)
+        return ("passed" if ok else "failed"),dict(
+            comparison=req["promotion"]["comparison"],checks_passed=ok,
+            baseline=before,candidate=after,max_lookup_regression_pct=limit)
     return ("passed" if ok else "failed"),dict(before=before,after=after)
 
 
