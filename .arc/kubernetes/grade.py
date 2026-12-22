@@ -65,6 +65,10 @@ def grade(req):
 
 
 if __name__=="__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="mounted-v1":
+        from arc_lab.controller.mounted import run_grade
+        run_grade(sys.argv[2],PATH,grade)
+        sys.exit(0)
     raw=base64.b64decode(sys.argv[1],validate=True)
     req=json.loads(raw)
     verdict,evidence=grade(req)
