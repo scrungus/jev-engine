@@ -7,7 +7,7 @@ use std::{error::Error, time::{Duration,Instant}};
 pub type Result<T> = std::result::Result<T,Box<dyn Error>>;
 pub const MODEL: &str = "dd4bf88aa50bebb02e7a26fbebed14682befd037e3e89789ee22b9793f82d226";
 fn field<'a>(v:&'a Value,k:&str)->Result<&'a str>{
-    v[k].as_str().filter(|s| !s.is_empty()).ok_or_else(||format!("missing {k}").into())
+    v[k].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(||format!("missing {k}").into())
 }
 fn bound(v:&Value,k:&str,default:usize)->Result<usize>{
     match v.get(k){None=>Ok(default),Some(n)=>n.as_u64().filter(|n|*n>0 && *n<=10000)
